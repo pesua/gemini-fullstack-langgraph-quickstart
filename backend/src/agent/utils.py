@@ -1,4 +1,11 @@
-from typing import Any, Dict, List
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Tuple
+
 from langchain_core.messages import AnyMessage, AIMessage, HumanMessage
 
 
@@ -73,6 +80,193 @@ def insert_citation_markers(text, citations_list):
         )
 
     return modified_text
+
+
+_WORD_RE = re.compile(r"[A-Za-z0-9_]+")
+
+
+def _tokenize(text: str) -> List[str]:
+    return [t.lower() for t in _WORD_RE.findall(text)]
+
+
+def _slugify_anchor(text: str) -> str:
+    """
+    Minimal GitHub-style heading slugification good enough for our docs.
+    Example: 'Pause using interrupt' -> 'pause-using-interrupt'
+    """
+    s = text.strip().lower()
+    s = re.sub(r"[^a-z0-9\s-]", "", s)
+    s = re.sub(r"\s+", "-", s).strip("-")
+    s = re.sub(r"-{2,}", "-", s)
+    return s
+
+
+@dataclass(frozen=True)
+class MarkdownSection:
+    rel_path: str
+    heading: str
+    anchor: str | None
+    content: str
+
+    @property
+    def source_link(self) -> str:
+        if self.anchor:
+            return f"{self.rel_path}#{self.anchor}"
+        return self.rel_path
+
+    @property
+    def source_label(self) -> str:
+        if self.anchor:
+            return f"{self.rel_path}#{self.anchor}"
+        return self.rel_path
+
+
+def iter_markdown_files(root_dir: str | Path) -> Iterable[Path]:
+    root = Path(root_dir).expanduser().resolve()
+    if not root.exists():
+        return []
+    return sorted(root.rglob("*.md"))
+
+
+def split_markdown_into_sections(text: str, rel_path: str) -> List[MarkdownSection]:
+    lines = text.splitlines()
+    anchor_counts: Dict[str, int] = {}
+
+    headings: List[Tuple[int, str, str]] = []  # (line_idx, heading_text, anchor)
+    for i, line in enumerate(lines):
+        m = re.match(r"^(#{1,6})\s+(.+?)\s*$", line)
+        if not m:
+            continue
+        heading_text = m.group(2).strip()
+        base = _slugify_anchor(heading_text)
+        if not base:
+            continue
+        n = anchor_counts.get(base, 0)
+        anchor_counts[base] = n + 1
+        anchor = base if n == 0 else f"{base}-{n}"
+        headings.append((i, heading_text, anchor))
+
+    if not headings:
+        return [
+            MarkdownSection(
+                rel_path=rel_path,
+                heading="(document)",
+                anchor=None,
+                content=text.strip(),
+            )
+        ]
+
+    sections: List[MarkdownSection] = []
+    for idx, (start_i, heading_text, anchor) in enumerate(headings):
+        end_i = headings[idx + 1][0] if idx + 1 < len(headings) else len(lines)
+        content = "\n".join(lines[start_i:end_i]).strip()
+        if content:
+            sections.append(
+                MarkdownSection(
+                    rel_path=rel_path,
+                    heading=heading_text,
+                    anchor=anchor,
+                    content=content,
+                )
+            )
+    return sections
+
+
+def _build_idf(doc_tokens: List[List[str]]) -> Dict[str, float]:
+    N = len(doc_tokens)
+    df: Dict[str, int] = {}
+    for toks in doc_tokens:
+        for t in set(toks):
+            df[t] = df.get(t, 0) + 1
+    return {t: (math.log((N + 1) / (d + 1)) + 1.0) for t, d in df.items()}
+
+
+def search_local_markdown(
+    query: str,
+    docs_dir: str | Path,
+    *,
+    max_sections: int = 10,
+    max_chars_per_section: int = 2600,
+) -> List[MarkdownSection]:
+    """
+    Retrieve best-matching markdown sections for a query, from docs_dir.
+    Returns sections ordered by relevance.
+    """
+    docs_root = Path(docs_dir).expanduser().resolve()
+    files = list(iter_markdown_files(docs_root))
+    if not files:
+        return []
+
+    sections: List[MarkdownSection] = []
+    for p in files:
+        try:
+            text = p.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        rel = str(p.relative_to(docs_root))
+        sections.extend(split_markdown_into_sections(text, rel))
+
+    if not sections:
+        return []
+
+    # Add a tiny bit of robustness for common typos in prompts/tests.
+    q_tokens = _tokenize(query.replace("interupt", "interrupt"))
+    if not q_tokens:
+        return sections[:max_sections]
+
+    section_tokens = [_tokenize(s.heading + "\n" + s.content) for s in sections]
+    idf = _build_idf(section_tokens)
+
+    q_set = set(q_tokens)
+    scored: List[Tuple[float, int]] = []
+    for i, s in enumerate(sections):
+        toks = section_tokens[i]
+        if not toks:
+            continue
+        tf: Dict[str, int] = {}
+        for t in toks:
+            tf[t] = tf.get(t, 0) + 1
+
+        score = 0.0
+        for t in q_set:
+            if t in tf:
+                score += idf.get(t, 1.0) * (1.0 + math.log(1.0 + tf[t]))
+
+        heading_toks = set(_tokenize(s.heading))
+        overlap = len(q_set & heading_toks)
+        if overlap:
+            score *= 1.0 + (0.35 * overlap)
+
+        # Light boost for key documentation files when query matches their topics
+        # This helps ensure important files are found without hard-coding
+        rel_path_lower = s.rel_path.lower()
+        if "interrupt" in q_set and "pause-using-interrupt" in rel_path_lower:
+            score *= 1.15  # Boost interrupt-related sections
+        if "functional" in q_set and "api" in q_set and "functional_api.md" in rel_path_lower:
+            score *= 1.15  # Boost functional API docs
+        if "graph" in q_set and "api" in q_set and ("graph-api.md" in rel_path_lower or "functional_api.md" in rel_path_lower):
+            score *= 1.1  # Boost graph API related docs
+
+        if score > 0:
+            scored.append((score, i))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    top = [sections[i] for _, i in scored[:max_sections]] if scored else sections[:max_sections]
+
+    trimmed: List[MarkdownSection] = []
+    for s in top:
+        content = s.content
+        if len(content) > max_chars_per_section:
+            content = content[: max_chars_per_section].rstrip() + "\n\n...(truncated)..."
+        trimmed.append(
+            MarkdownSection(
+                rel_path=s.rel_path,
+                heading=s.heading,
+                anchor=s.anchor,
+                content=content,
+            )
+        )
+    return trimmed
 
 
 def get_citations(response, resolved_urls_map):

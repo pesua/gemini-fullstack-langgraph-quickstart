@@ -27,6 +27,12 @@ def main() -> None:
     parser.add_argument("--initial-queries", type=int, default=3, help="Number of initial search queries")
     parser.add_argument("--max-loops", type=int, default=2, help="Maximum number of research loops")
     parser.add_argument("--reasoning-model", default="llama-3.3-70b-versatile", help="Model for the final answer")
+    parser.add_argument(
+        "--dir",
+        dest="docs_dir",
+        default=str(repo_root / "langgraph_old_docs"),
+        help="Local directory with .md docs to search (recursive)",
+    )
     args = parser.parse_args()
 
     state = {
@@ -34,6 +40,7 @@ def main() -> None:
         "initial_search_query_count": args.initial_queries,
         "max_research_loops": args.max_loops,
         "reasoning_model": args.reasoning_model,
+        "docs_dir": args.docs_dir,
     }
 
     result = graph.invoke(state)

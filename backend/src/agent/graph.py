@@ -1,5 +1,6 @@
 import os
 import json
+import re
 import requests
 from pathlib import Path
 from dotenv import load_dotenv
@@ -14,11 +15,11 @@ from agent.configuration import Configuration
 from agent.prompts import (
     get_current_date,
     query_writer_instructions,
-    web_searcher_instructions,
+    local_searcher_instructions,
     reflection_instructions,
     answer_instructions,
 )
-from agent.utils import get_research_topic
+from agent.utils import get_research_topic, search_local_markdown
 
 # Load .env from backend directory regardless of where script is run from
 backend_dir = Path(__file__).resolve().parents[2]
@@ -42,7 +43,7 @@ def generate_query(state: OverallState, config: RunnableConfig) -> QueryGenerati
         result_text = groq_client.complete(
             formatted_prompt,
             model=configurable.query_generator_model,
-            temperature=1.0
+            temperature=0  # Deterministic query generation for consistency
         )
         parsed = json.loads(result_text)
         queries = parsed.get("query") or parsed.get("queries") or []
@@ -56,20 +57,40 @@ def generate_query(state: OverallState, config: RunnableConfig) -> QueryGenerati
         queries = [l for l in lines if len(l) < 500]
 
     return {"search_query": queries[: state["initial_search_query_count"]]}
-def continue_to_web_research(state: QueryGenerationState):
+def continue_to_web_research(state: OverallState):
     """Send each search query to web_research node in parallel."""
     return [
-        Send("web_research", {"search_query": search_query, "id": int(idx)})
+        Send(
+            "web_research",
+            {
+                "search_query": search_query,
+                "id": int(idx),
+                "docs_dir": state.get("docs_dir"),
+            },
+        )
         for idx, search_query in enumerate(state["search_query"])
     ]
 
 
 def web_research(state: WebSearchState, config: RunnableConfig) -> OverallState:
-    """Synthesize research summary for a search query using Groq."""
+    """Search local docs and synthesize a summary for a search query."""
     configurable = Configuration.from_runnable_config(config)
-    formatted_prompt = web_searcher_instructions.format(
-        current_date=get_current_date(),
+    docs_dir = state.get("docs_dir") or os.getenv("DOCS_DIR") or "langgraph_old_docs"
+
+    sections = search_local_markdown(state["search_query"], docs_dir, max_sections=10)
+    if not sections:
+        excerpts = f"(No .md files found under docs_dir={docs_dir!r})"
+    else:
+        excerpts_parts = []
+        for s in sections:
+            excerpts_parts.append(
+                f"- SOURCE: [{s.source_label}]({s.source_link})\n\n{s.content}"
+            )
+        excerpts = "\n\n---\n\n".join(excerpts_parts)
+
+    formatted_prompt = local_searcher_instructions.format(
         research_topic=state["search_query"],
+        excerpts=excerpts,
     )
 
     try:
@@ -81,7 +102,10 @@ def web_research(state: WebSearchState, config: RunnableConfig) -> OverallState:
         if "429" in error_msg:
             response_text = "[Rate Limit] Groq API rate limit reached. Please wait a few moments and try again."
         else:
-            response_text = f"[Offline fallback] Could not reach Groq API. Query: {state['search_query']}"
+            response_text = (
+                f"[Offline fallback] Could not reach Groq API. "
+                f"Query: {state['search_query']}. docs_dir={docs_dir}"
+            )
 
     return {
         "sources_gathered": [],
@@ -107,7 +131,7 @@ def reflection(state: OverallState, config: RunnableConfig) -> ReflectionState:
         result_text = groq_client.complete(
             formatted_prompt,
             model=reasoning_model,
-            temperature=1.0
+            temperature=0  # Deterministic reflection for consistency
         )
         parsed = json.loads(result_text)
         is_sufficient = bool(parsed.get("is_sufficient", False))
@@ -145,6 +169,7 @@ def evaluate_research(state: ReflectionState, config: RunnableConfig) -> Overall
                 {
                     "search_query": follow_up_query,
                     "id": state["number_of_ran_queries"] + int(idx),
+                    "docs_dir": state.get("docs_dir"),
                 },
             )
             for idx, follow_up_query in enumerate(state["follow_up_queries"])
@@ -169,6 +194,30 @@ def finalize_answer(state: OverallState, config: RunnableConfig):
             model=reasoning_model,
             temperature=0
         )
+        
+        # Ensure Sources section is always present
+        if "Sources:" not in result_text and "sources:" not in result_text.lower():
+            # Extract sources from summaries if available
+            sources_list = []
+            seen_sources = set()
+            for summary in state.get("web_research_result", []):
+                # Try to extract source links from summary (they should be in format [label](link))
+                source_pattern = r'\[([^\]]+)\]\(([^\)]+)\)'
+                matches = re.findall(source_pattern, summary)
+                for label, link in matches:
+                    if link.startswith(("concepts/", "how-tos/")) and link not in seen_sources:
+                        sources_list.append(f"- [{label}]({link})")
+                        seen_sources.add(link)
+                        if len(sources_list) >= 8:
+                            break
+                if len(sources_list) >= 8:
+                    break
+            
+            if sources_list:
+                result_text += "\n\nSources:\n" + "\n".join(sources_list[:8])
+            else:
+                result_text += "\n\nSources:\n- (Sources could not be extracted from summaries)"
+                
     except Exception as e:
         error_msg = str(e)
         if "429" in error_msg:
