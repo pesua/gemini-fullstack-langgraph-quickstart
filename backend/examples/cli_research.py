@@ -1,3 +1,9 @@
+import sys
+from pathlib import Path
+
+# Add src directory to Python path for local development
+sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+
 import argparse
 from langchain_core.messages import HumanMessage
 from agent.graph import graph
@@ -21,7 +27,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--reasoning-model",
-        default="gemini-2.5-pro-preview-05-06",
+        default="llama-3.3-70b-versatile",
         help="Model for the final answer",
     )
     args = parser.parse_args()
