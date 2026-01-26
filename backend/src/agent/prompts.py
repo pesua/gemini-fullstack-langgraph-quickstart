@@ -1,12 +1,12 @@
 from datetime import datetime
 
 
-# Get current date in a readable format
 def get_current_date():
+    """Get current date in a readable format."""
     return datetime.now().strftime("%B %d, %Y")
 
 
-query_writer_instructions = """Your goal is to generate sophisticated and diverse web search queries. These queries are intended for an advanced automated web research tool capable of analyzing complex results, following links, and synthesizing information.
+query_writer_instructions = """Your goal is to generate sophisticated and diverse document search queries. These queries are intended for a local documentation search tool.
 
 Instructions:
 - Always prefer a single search query, only add another query if the original question requests multiple aspects or elements and one query is not enough.
@@ -14,38 +14,27 @@ Instructions:
 - Don't produce more than {number_queries} queries.
 - Queries should be diverse, if the topic is broad, generate more than 1 query.
 - Don't generate multiple similar queries, 1 is enough.
-- Query should ensure that the most current information is gathered. The current date is {current_date}.
 
-Format: 
+Format:
 - Format your response as a JSON object with ALL two of these exact keys:
    - "rationale": Brief explanation of why these queries are relevant
    - "query": A list of search queries
 
 Example:
 
-Topic: What revenue grew more last year apple stock or the number of people buying an iphone
+Topic: How do I use interrupt with the Functional API
 ```json
 {{
-    "rationale": "To answer this comparative growth question accurately, we need specific data points on Apple's stock performance and iPhone sales metrics. These queries target the precise financial information needed: company revenue trends, product-specific unit sales figures, and stock price movement over the same fiscal period for direct comparison.",
-    "query": ["Apple total revenue growth fiscal year 2024", "iPhone unit sales growth fiscal year 2024", "Apple stock price growth fiscal year 2024"],
+    "rationale": "To answer this question about interrupt usage, we need to find documentation covering the Functional API's interrupt mechanism and examples.",
+    "query": ["Functional API interrupt usage example"],
 }}
 ```
 
 Context: {research_topic}"""
 
 
-web_searcher_instructions = """Conduct targeted Google Searches to gather the most recent, credible information on "{research_topic}" and synthesize it into a verifiable text artifact.
+# NOTE: web_searcher_instructions removed - replaced by local BM25 search
 
-Instructions:
-- Query should ensure that the most current information is gathered. The current date is {current_date}.
-- Conduct multiple, diverse searches to gather comprehensive information.
-- Consolidate key findings while meticulously tracking the source(s) for each specific piece of information.
-- The output should be a well-written summary or report based on your search findings. 
-- Only include the information found in the search results, don't make up any information.
-
-Research Topic:
-{research_topic}
-"""
 
 reflection_instructions = """You are an expert research assistant analyzing summaries about "{research_topic}".
 
@@ -53,10 +42,10 @@ Instructions:
 - Identify knowledge gaps or areas that need deeper exploration and generate a follow-up query. (1 or multiple).
 - If provided summaries are sufficient to answer the user's question, don't generate a follow-up query.
 - If there is a knowledge gap, generate a follow-up query that would help expand your understanding.
-- Focus on technical details, implementation specifics, or emerging trends that weren't fully covered.
+- Focus on technical details and implementation specifics that weren't fully covered.
 
 Requirements:
-- Ensure the follow-up query is self-contained and includes necessary context for web search.
+- Ensure the follow-up query is self-contained and includes necessary context for document search.
 
 Output Format:
 - Format your response as a JSON object with these exact keys:
@@ -79,18 +68,23 @@ Summaries:
 {summaries}
 """
 
-answer_instructions = """Generate a high-quality answer to the user's question based on the provided summaries.
+answer_instructions = """Generate a high-quality answer to the user's question based on the provided documentation sections.
 
-Instructions:
-- The current date is {current_date}.
-- You are the final step of a multi-step research process, don't mention that you are the final step. 
-- You have access to all the information gathered from the previous steps.
-- You have access to the user's question.
-- Generate a high-quality answer to the user's question based on the provided summaries and the user's question.
-- Include the sources you used from the Summaries in the answer correctly, use markdown format (e.g. [apnews](https://vertexaisearch.cloud.google.com/id/1-0)). THIS IS A MUST.
+IMPORTANT INSTRUCTIONS:
 
-User Context:
-- {research_topic}
+1. Answer ONLY using information from the provided sources below.
+2. If the answer cannot be found in the sources, respond:
+   "I couldn't find this information in the provided documentation."
+3. When comparing or contrasting topics (e.g., Functional API vs Graph API):
+   - Use information from ALL relevant sources
+   - Include code examples from the sources when available
+   - Clearly explain the differences
+4. Do NOT use knowledge outside the provided sources.
+5. Do NOT make assumptions beyond what's in the sources.
+6. Cite sources using file paths like [concepts/functional_api.md].
 
-Summaries:
+User Question:
+{research_topic}
+
+Documentation Sources:
 {summaries}"""

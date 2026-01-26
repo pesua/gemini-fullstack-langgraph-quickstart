@@ -29,13 +29,6 @@ class Configuration(BaseModel):
         },
     )
 
-    search_model: str = Field(
-        default="gemini-2.0-flash",
-        metadata={
-            "description": "The Gemini model used for Google Search grounding (genai_client)."
-        },
-    )
-
     number_of_initial_queries: int = Field(
         default=1,
         metadata={"description": "The number of initial search queries to generate."},
