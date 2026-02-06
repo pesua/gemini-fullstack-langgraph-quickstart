@@ -1,201 +1,159 @@
 import os
-
-from agent.tools_and_schemas import SearchQueryList, Reflection
+import json
+import re
+import requests
+from pathlib import Path
 from dotenv import load_dotenv
 from langchain_core.messages import AIMessage
 from langgraph.types import Send
-from langgraph.graph import StateGraph
-from langgraph.graph import START, END
+from langgraph.graph import StateGraph, START, END
 from langchain_core.runnables import RunnableConfig
-from google.genai import Client
 
-from agent.state import (
-    OverallState,
-    QueryGenerationState,
-    ReflectionState,
-    WebSearchState,
-)
+from agent.groq_client import GroqClient
+from agent.state import OverallState, QueryGenerationState, ReflectionState, WebSearchState
 from agent.configuration import Configuration
 from agent.prompts import (
     get_current_date,
     query_writer_instructions,
-    web_searcher_instructions,
+    local_searcher_instructions,
     reflection_instructions,
     answer_instructions,
 )
-from langchain_google_genai import ChatGoogleGenerativeAI
-from agent.utils import (
-    get_citations,
-    get_research_topic,
-    insert_citation_markers,
-    resolve_urls,
-)
+from agent.utils import get_research_topic, search_local_markdown
 
-load_dotenv()
-
-if os.getenv("GEMINI_API_KEY") is None:
-    raise ValueError("GEMINI_API_KEY is not set")
-
-# Used for Google Search API
-genai_client = Client(api_key=os.getenv("GEMINI_API_KEY"))
+# Load .env from backend directory regardless of where script is run from
+backend_dir = Path(__file__).resolve().parents[2]
+env_file = backend_dir / ".env"
+load_dotenv(dotenv_path=str(env_file))
+groq_client = GroqClient(api_key=os.getenv("GROQ_API_KEY"))
 
 
-# Nodes
 def generate_query(state: OverallState, config: RunnableConfig) -> QueryGenerationState:
-    """LangGraph node that generates search queries based on the User's question.
-
-    Uses Gemini 2.0 Flash to create an optimized search queries for web research based on
-    the User's question.
-
-    Args:
-        state: Current graph state containing the User's question
-        config: Configuration for the runnable, including LLM provider settings
-
-    Returns:
-        Dictionary with state update, including search_query key containing the generated queries
-    """
+    """Generate initial search queries from user's question."""
     configurable = Configuration.from_runnable_config(config)
-
-    # check for custom initial search query count
-    if state.get("initial_search_query_count") is None:
-        state["initial_search_query_count"] = configurable.number_of_initial_queries
-
-    # init Gemini 2.0 Flash
-    llm = ChatGoogleGenerativeAI(
-        model=configurable.query_generator_model,
-        temperature=1.0,
-        max_retries=2,
-        api_key=os.getenv("GEMINI_API_KEY"),
-    )
-    structured_llm = llm.with_structured_output(SearchQueryList)
-
-    # Format the prompt
+    
     current_date = get_current_date()
     formatted_prompt = query_writer_instructions.format(
         current_date=current_date,
         research_topic=get_research_topic(state["messages"]),
         number_queries=state["initial_search_query_count"],
     )
-    # Generate the search queries
-    result = structured_llm.invoke(formatted_prompt)
-    return {"search_query": result.query}
 
+    try:
+        result_text = groq_client.complete(
+            formatted_prompt,
+            model=configurable.query_generator_model,
+            temperature=0  # Deterministic query generation for consistency
+        )
+        parsed = json.loads(result_text)
+        queries = parsed.get("query") or parsed.get("queries") or []
+    except requests.RequestException:
+        # API unavailable - use research topic as fallback
+        topic = get_research_topic(state["messages"])
+        queries = [topic] if isinstance(topic, str) else ["research topic"]
+    except json.JSONDecodeError:
+        # JSON parsing failed - extract queries from lines
+        lines = [l.strip() for l in result_text.splitlines() if l.strip()]
+        queries = [l for l in lines if len(l) < 500]
 
-def continue_to_web_research(state: QueryGenerationState):
-    """LangGraph node that sends the search queries to the web research node.
-
-    This is used to spawn n number of web research nodes, one for each search query.
-    """
+    return {"search_query": queries[: state["initial_search_query_count"]]}
+def continue_to_web_research(state: OverallState):
+    """Send each search query to web_research node in parallel."""
     return [
-        Send("web_research", {"search_query": search_query, "id": int(idx)})
+        Send(
+            "web_research",
+            {
+                "search_query": search_query,
+                "id": int(idx),
+                "docs_dir": state.get("docs_dir"),
+            },
+        )
         for idx, search_query in enumerate(state["search_query"])
     ]
 
 
 def web_research(state: WebSearchState, config: RunnableConfig) -> OverallState:
-    """LangGraph node that performs web research using the native Google Search API tool.
-
-    Executes a web search using the native Google Search API tool in combination with Gemini 2.0 Flash.
-
-    Args:
-        state: Current graph state containing the search query and research loop count
-        config: Configuration for the runnable, including search API settings
-
-    Returns:
-        Dictionary with state update, including sources_gathered, research_loop_count, and web_research_results
-    """
-    # Configure
+    """Search local docs and synthesize a summary for a search query."""
     configurable = Configuration.from_runnable_config(config)
-    formatted_prompt = web_searcher_instructions.format(
-        current_date=get_current_date(),
+    docs_dir = state.get("docs_dir") or os.getenv("DOCS_DIR") or "langgraph_old_docs"
+
+    sections = search_local_markdown(state["search_query"], docs_dir, max_sections=10)
+    if not sections:
+        excerpts = f"(No .md files found under docs_dir={docs_dir!r})"
+    else:
+        excerpts_parts = []
+        for s in sections:
+            excerpts_parts.append(
+                f"- SOURCE: [{s.source_label}]({s.source_link})\n\n{s.content}"
+            )
+        excerpts = "\n\n---\n\n".join(excerpts_parts)
+
+    formatted_prompt = local_searcher_instructions.format(
         research_topic=state["search_query"],
+        excerpts=excerpts,
     )
 
-    # Uses the google genai client as the langchain client doesn't return grounding metadata
-    response = genai_client.models.generate_content(
-        model=configurable.query_generator_model,
-        contents=formatted_prompt,
-        config={
-            "tools": [{"google_search": {}}],
-            "temperature": 0,
-        },
-    )
-    # resolve the urls to short urls for saving tokens and time
-    resolved_urls = resolve_urls(
-        response.candidates[0].grounding_metadata.grounding_chunks, state["id"]
-    )
-    # Gets the citations and adds them to the generated text
-    citations = get_citations(response, resolved_urls)
-    modified_text = insert_citation_markers(response.text, citations)
-    sources_gathered = [item for citation in citations for item in citation["segments"]]
+    try:
+        response_text = groq_client.complete(
+            formatted_prompt, model=configurable.query_generator_model, temperature=0
+        )
+    except Exception as e:
+        error_msg = str(e)
+        if "429" in error_msg:
+            response_text = "[Rate Limit] Groq API rate limit reached. Please wait a few moments and try again."
+        else:
+            response_text = (
+                f"[Offline fallback] Could not reach Groq API. "
+                f"Query: {state['search_query']}. docs_dir={docs_dir}"
+            )
 
     return {
-        "sources_gathered": sources_gathered,
+        "sources_gathered": [],
         "search_query": [state["search_query"]],
-        "web_research_result": [modified_text],
+        "web_research_result": [response_text],
     }
 
 
 def reflection(state: OverallState, config: RunnableConfig) -> ReflectionState:
-    """LangGraph node that identifies knowledge gaps and generates potential follow-up queries.
-
-    Analyzes the current summary to identify areas for further research and generates
-    potential follow-up queries. Uses structured output to extract
-    the follow-up query in JSON format.
-
-    Args:
-        state: Current graph state containing the running summary and research topic
-        config: Configuration for the runnable, including LLM provider settings
-
-    Returns:
-        Dictionary with state update, including search_query key containing the generated follow-up query
-    """
+    """Check if research is sufficient, identify gaps, and suggest follow-up queries."""
     configurable = Configuration.from_runnable_config(config)
-    # Increment the research loop count and get the reasoning model
     state["research_loop_count"] = state.get("research_loop_count", 0) + 1
     reasoning_model = state.get("reasoning_model", configurable.reflection_model)
 
-    # Format the prompt
     current_date = get_current_date()
     formatted_prompt = reflection_instructions.format(
         current_date=current_date,
         research_topic=get_research_topic(state["messages"]),
         summaries="\n\n---\n\n".join(state["web_research_result"]),
     )
-    # init Reasoning Model
-    llm = ChatGoogleGenerativeAI(
-        model=reasoning_model,
-        temperature=1.0,
-        max_retries=2,
-        api_key=os.getenv("GEMINI_API_KEY"),
-    )
-    result = llm.with_structured_output(Reflection).invoke(formatted_prompt)
+
+    try:
+        result_text = groq_client.complete(
+            formatted_prompt,
+            model=reasoning_model,
+            temperature=0  # Deterministic reflection for consistency
+        )
+        parsed = json.loads(result_text)
+        is_sufficient = bool(parsed.get("is_sufficient", False))
+        knowledge_gap = parsed.get("knowledge_gap", "")
+        follow_up_queries = parsed.get("follow_up_queries", [])
+    except (requests.RequestException, json.JSONDecodeError):
+        # Assume sufficiency if analysis fails to avoid infinite loops
+        is_sufficient = True
+        knowledge_gap = ""
+        follow_up_queries = []
 
     return {
-        "is_sufficient": result.is_sufficient,
-        "knowledge_gap": result.knowledge_gap,
-        "follow_up_queries": result.follow_up_queries,
+        "is_sufficient": is_sufficient,
+        "knowledge_gap": knowledge_gap,
+        "follow_up_queries": follow_up_queries,
         "research_loop_count": state["research_loop_count"],
         "number_of_ran_queries": len(state["search_query"]),
     }
 
 
-def evaluate_research(
-    state: ReflectionState,
-    config: RunnableConfig,
-) -> OverallState:
-    """LangGraph routing function that determines the next step in the research flow.
-
-    Controls the research loop by deciding whether to continue gathering information
-    or to finalize the summary based on the configured maximum number of research loops.
-
-    Args:
-        state: Current graph state containing the research loop count
-        config: Configuration for the runnable, including max_research_loops setting
-
-    Returns:
-        String literal indicating the next node to visit ("web_research" or "finalize_summary")
-    """
+def evaluate_research(state: ReflectionState, config: RunnableConfig) -> OverallState:
+    """Decide whether to continue research or finalize answer."""
     configurable = Configuration.from_runnable_config(config)
     max_research_loops = (
         state.get("max_research_loops")
@@ -211,6 +169,7 @@ def evaluate_research(
                 {
                     "search_query": follow_up_query,
                     "id": state["number_of_ran_queries"] + int(idx),
+                    "docs_dir": state.get("docs_dir"),
                 },
             )
             for idx, follow_up_query in enumerate(state["follow_up_queries"])
@@ -218,22 +177,10 @@ def evaluate_research(
 
 
 def finalize_answer(state: OverallState, config: RunnableConfig):
-    """LangGraph node that finalizes the research summary.
-
-    Prepares the final output by deduplicating and formatting sources, then
-    combining them with the running summary to create a well-structured
-    research report with proper citations.
-
-    Args:
-        state: Current graph state containing the running summary and sources gathered
-
-    Returns:
-        Dictionary with state update, including running_summary key containing the formatted final summary with sources
-    """
+    """Synthesize final answer from research summaries."""
     configurable = Configuration.from_runnable_config(config)
     reasoning_model = state.get("reasoning_model") or configurable.answer_model
 
-    # Format the prompt
     current_date = get_current_date()
     formatted_prompt = answer_instructions.format(
         current_date=current_date,
@@ -241,53 +188,61 @@ def finalize_answer(state: OverallState, config: RunnableConfig):
         summaries="\n---\n\n".join(state["web_research_result"]),
     )
 
-    # init Reasoning Model, default to Gemini 2.5 Flash
-    llm = ChatGoogleGenerativeAI(
-        model=reasoning_model,
-        temperature=0,
-        max_retries=2,
-        api_key=os.getenv("GEMINI_API_KEY"),
-    )
-    result = llm.invoke(formatted_prompt)
-
-    # Replace the short urls with the original urls and add all used urls to the sources_gathered
-    unique_sources = []
-    for source in state["sources_gathered"]:
-        if source["short_url"] in result.content:
-            result.content = result.content.replace(
-                source["short_url"], source["value"]
-            )
-            unique_sources.append(source)
+    try:
+        result_text = groq_client.complete(
+            formatted_prompt,
+            model=reasoning_model,
+            temperature=0
+        )
+        
+        # Ensure Sources section is always present
+        if "Sources:" not in result_text and "sources:" not in result_text.lower():
+            # Extract sources from summaries if available
+            sources_list = []
+            seen_sources = set()
+            for summary in state.get("web_research_result", []):
+                # Try to extract source links from summary (they should be in format [label](link))
+                source_pattern = r'\[([^\]]+)\]\(([^\)]+)\)'
+                matches = re.findall(source_pattern, summary)
+                for label, link in matches:
+                    if link.startswith(("concepts/", "how-tos/")) and link not in seen_sources:
+                        sources_list.append(f"- [{label}]({link})")
+                        seen_sources.add(link)
+                        if len(sources_list) >= 8:
+                            break
+                if len(sources_list) >= 8:
+                    break
+            
+            if sources_list:
+                result_text += "\n\nSources:\n" + "\n".join(sources_list[:8])
+            else:
+                result_text += "\n\nSources:\n- (Sources could not be extracted from summaries)"
+                
+    except Exception as e:
+        error_msg = str(e)
+        if "429" in error_msg:
+            result_text = "[Rate Limit] Groq API rate limit reached. Please wait a few moments and try again."
+        else:
+            result_text = "[Offline fallback] Could not reach Groq API to synthesize final answer."
 
     return {
-        "messages": [AIMessage(content=result.content)],
-        "sources_gathered": unique_sources,
+        "messages": [AIMessage(content=result_text)],
+        "sources_gathered": state.get("sources_gathered", [])
     }
 
 
-# Create our Agent Graph
+# Create Agent Graph
 builder = StateGraph(OverallState, config_schema=Configuration)
 
-# Define the nodes we will cycle between
 builder.add_node("generate_query", generate_query)
 builder.add_node("web_research", web_research)
 builder.add_node("reflection", reflection)
 builder.add_node("finalize_answer", finalize_answer)
 
-# Set the entrypoint as `generate_query`
-# This means that this node is the first one called
 builder.add_edge(START, "generate_query")
-# Add conditional edge to continue with search queries in a parallel branch
-builder.add_conditional_edges(
-    "generate_query", continue_to_web_research, ["web_research"]
-)
-# Reflect on the web research
+builder.add_conditional_edges("generate_query", continue_to_web_research, ["web_research"])
 builder.add_edge("web_research", "reflection")
-# Evaluate the research
-builder.add_conditional_edges(
-    "reflection", evaluate_research, ["web_research", "finalize_answer"]
-)
-# Finalize the answer
+builder.add_conditional_edges("reflection", evaluate_research, ["web_research", "finalize_answer"])
 builder.add_edge("finalize_answer", END)
 
 graph = builder.compile(name="pro-search-agent")

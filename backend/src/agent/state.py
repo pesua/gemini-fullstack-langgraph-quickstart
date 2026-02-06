@@ -6,7 +6,6 @@ from typing import TypedDict
 from langgraph.graph import add_messages
 from typing_extensions import Annotated
 
-
 import operator
 
 
@@ -19,6 +18,7 @@ class OverallState(TypedDict):
     max_research_loops: int
     research_loop_count: int
     reasoning_model: str
+    docs_dir: str
 
 
 class ReflectionState(TypedDict):
@@ -27,6 +27,7 @@ class ReflectionState(TypedDict):
     follow_up_queries: Annotated[list, operator.add]
     research_loop_count: int
     number_of_ran_queries: int
+    docs_dir: str
 
 
 class Query(TypedDict):
@@ -35,12 +36,14 @@ class Query(TypedDict):
 
 
 class QueryGenerationState(TypedDict):
-    search_query: list[Query]
+    # The graph uses a list of plain string queries.
+    search_query: list[str]
 
 
 class WebSearchState(TypedDict):
     search_query: str
     id: str
+    docs_dir: str
 
 
 @dataclass(kw_only=True)
